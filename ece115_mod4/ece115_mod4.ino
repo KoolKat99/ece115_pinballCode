@@ -75,6 +75,7 @@ unsigned long LTEIRRamp = 0;
 unsigned long LTEIRLoop = 0;
 unsigned long LTESpeakerToneWait = 0;
 unsigned long LTESpeakerOn = 0;
+unsigned long LTEDisplay = 0;
 
 unsigned long LTEDebug1 = 0;
 unsigned long LTEDebug2 = 0;
@@ -85,9 +86,17 @@ bool speakerEmittingFlag = false;       // for overriding
 // global vars for game logic
 int8_t score = -1;
 int currentRound = 0;
+int numRounds = 3;
 bool timerActive = false;
 bool IdleFlashScoreOn = false;
 bool nextRoundFlag = false;
+bool gameOn = false;
+bool roundsOver = false;
+
+//Interrupt debugging booleans
+bool debugPZInterrupt = false;
+bool debugPlayfieldActiveIRSensor = false;
+bool debugLoopIRSensor = false;
 
 Servo ballGates;
 const uint8_t ballGatesPWMpin = 5;
@@ -122,50 +131,70 @@ void setup() {
 
 void loop() {
   // beginning of game; wait 5 seconds w idle animation (see below)
-  while(waitUntilNextExecution(LTEInitializeGame,5000) || currentRound > 0){
-    // active game loop
-    if(waitUntilNextExecution(LTEDebug1,500)){
-      Serial.println("game running");
-      Serial.println("current round: " + String(currentRound));
-      // Serial.println("IR LOSE PIN reading: " + String(digitalRead(IRLosePin)));
-      // Serial.println(speakerEmittingFlag);  
-    }
-    
-    //initial actions of the first round
-    if(currentRound == 0){
-      currentRound = 1;           // activate loop
-      score = 0;                  // score from -1 to 0
-      timerActive = false;        // timer to increment score
-      LTETimerScore = millis();   // timer score incrementer starts at the beginning of the round
-      nextRoundFlag = true;
-    }
+  
 
-    // spin motor + turn on actuators
-
-    // IR detector white house
-    if(/*IR WHITE HOUSE DETECTED*/false){
-      score += 5;
-    }
-
-    // INTERRUPT: increase round counter when IR sees losing ball; RISING EDGE
-    // post interrupt, move ballToPlungerServo servo
-    if(nextRoundFlag){
-      ballToPlungerServo();
-      nextRoundFlag = false;
-      timerActive = false;
-    }
-    
-    // timer increasing score, one point every 5 seconds; NEED A WAY TO TURN BACK ON AFTER LOST (another ir sensor?)
-    if(waitUntilNextExecution(LTETimerScore,5000) /*&& timerActive*/){
-      score++;
-    }
-
-    intToDisplay(score);
-
-    // singy songy type shit with buzzer?
+  /////////////////////////////// MAIN GAME LOGIC ////////////////////////////////////
+  if(waitUntilNextExecution(LTEDebug1,500)){
+    Serial.println("game running");
+    Serial.println("current round: " + String(currentRound));
+    // Serial.println("IR LOSE PIN reading: " + String(digitalRead(IRLosePin)));
+    // Serial.println(speakerEmittingFlag);  
+  }
+  
+  //initial actions of the first round
+  if(currentRound == 0){
+    currentRound = 1;           // activate loop
+    score = 0;                  // score from -1 to 0
+    timerActive = false;        // timer to increment score
+    LTETimerScore = millis();   // timer score incrementer starts at the beginning of the round
+    nextRoundFlag = true;
   }
 
-  ////////////////////////////////////////////////// END OF MAIN GAME LOOP
+  // spin motor + turn on actuators
+
+  // IR detector white house
+  if(/*IR WHITE HOUSE DETECTED*/false){
+    score += 5;
+  }
+
+  // INTERRUPT: increase round counter when IR sees losing ball; RISING EDGE
+  // post interrupt, move ballToPlungerServo servo
+  if(nextRoundFlag){
+    Serial.print("\n\nActivating plunger servo mechanism...\n\n");
+    ballToPlungerServo();
+    nextRoundFlag = false;
+    timerActive = false;
+  }
+  
+  // timer increasing score, one point every 5 seconds; NEED A WAY TO TURN BACK ON AFTER LOST (another ir sensor?)
+  if(waitUntilNextExecution(LTETimerScore,5000) /*&& timerActive*/){
+    score++;
+  }
+
+  //display score every 10ms
+  if(waitUntilNextExecution(LTEDisplay,10) && gameOn) {
+    intToDisplay();
+  }
+  /////////////////////////// END OF MAIN GAME LOGIC /////////////////////////////////
+
+
+  ////////////////////////// DEBUGGING CODE ////////////////////////
+  if(debugPZInterrupt) {
+    Serial.print("\n\nPiazzo Sensor INTERRUPT called, round over...\n\n");
+    debugPZInterrupt = false;
+  }
+
+  if(debugPlayfieldActiveIRSensor) {
+    Serial.print("\n\nPlayfield IR sensor INTERRUPT called, playfield is now active...\n\n");
+    debugPlayfieldActiveIRSensor = false;
+  }
+ 
+  if(debugLoopIRSensor) {
+    Serial.print("\n\nLoop IR sensor INTERRUPT called, increasing score...\n\n");
+    debugLoopIRSensor = false;
+  }  
+  ////////////////////// END OF DEBUGGING CODE /////////////////////
+
 
   if(waitUntilNextExecution(LTEDebug2,500)){
     Serial.println("idling");
@@ -177,12 +206,16 @@ void loop() {
 
   // turn off actuators + motors here?
   // if game isnt running, idle animations will run here:
-  if(score == -1){
+  if(!gameOn){
     // machine just turned on, have some idle animation playing in the 7seg displays
     if(waitUntilNextExecution(LTEFlashingScore,100)){
       loopingAnimation();
     }
-  } else {
+    gameOn = true;
+  } 
+
+  // This occurs when PZ sensor sets roundsOver flag to true.
+  if(gameOn && roundsOver){
     // machine has already been played, flash the score every qtr second
     if(waitUntilNextExecution(LTEFlashingScore,250)){
       IdleFlashScoreOn = !IdleFlashScoreOn;
@@ -215,25 +248,33 @@ void PZloseInterrupt(){
   if(waitUntilNextExecution(LTEIRLose,1000) && currentRound > 0){
     currentRound++;
     timerActive = false;
-    if(currentRound > 3){
-      currentRound = 0;
+    if(currentRound > numRounds){
+      roundOver = true;
+      //currentRound = 0;
       LTEInitializeGame = millis();
     }
-    Serial.print("INTERRUPTED");
+    debugPZInterrupt = true;
     nextRoundFlag = true;
   }
 }
 
+/**
+ * Once plunger shoots pinball, IR sensor sees ball and calls interrupt.
+ * Interrupt turns on timerActive flag which allows for points to accumulate
+ * while the game is on going.
+ */
 void playfieldActive(){
   if(waitUntilNextExecution(LTEIRRamp,1000) && currentRound > 0){
     timerActive = true;
   }
+  debugPlayfieldActiveIRSensor = true;
 }
 
 void ballThroughLoop(){
   if(waitUntilNextExecution(LTEIRLoop,1000) && currentRound > 0){
     score += 5;
   }
+  debugLoopIRSensor = true;
 }
 
 // blocking code allowing ball to plunger
@@ -273,18 +314,23 @@ void outputDisplay(uint8_t binaryInput){
   digitalWrite(RCLKPin,HIGH);
 }
 
-void intToDisplay(int inputInt){
-  // displays an integer from 0-99 onto the 7seg displays (must be nonblocking, continuously looped/ran)
-  outputDisplay(numberToDisplay[inputInt % 10]);
-  digitalWrite(SegRightEnablePin,HIGH); // turning on BJT for the right 7seg (LSB display)
-  delay(1);
-  //quit here; have bulshit run here; therefore no delays
-  digitalWrite(SegRightEnablePin,LOW); 
-  outputDisplay(numberToDisplay[(inputInt / 10) % 10]);
-  digitalWrite(SegLeftEnablePin,HIGH); // turning on BJT for the left 7seg (MSB display)
-  delay(1);
-  // have bulshit run here; therefore no delays
-  digitalWrite(SegLeftEnablePin,LOW);
+/**
+ * Display score in a non blocking manner using a hardware timer
+ */
+void intToDisplay() {
+  if(rightOn) {
+    //if rightOn is on then turn off and turn on left
+    digitalWrite(SegRightEnablePin,LOW); 
+    outputDisplay(numberToDisplay[(static_cast<int>(score) / 10) % 10]);
+    digitalWrite(SegLeftEnablePin,HIGH);
+    rightOn = false;
+  }else {
+    //if rightOn is off then turn off left and then turn on right
+    digitalWrite(SegLeftEnablePin,LOW);
+    outputDisplay(numberToDisplay[static_cast<int>(score) % 10]);
+    digitalWrite(SegRightEnablePin,HIGH);
+    rightOn = true;
+  }
 }
 
 void loopingAnimation(){
